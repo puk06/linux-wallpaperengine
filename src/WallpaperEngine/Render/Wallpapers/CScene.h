@@ -45,6 +45,12 @@ public:
     [[nodiscard]] const std::vector<CObject*>& getObjectsByRenderOrder () const;
     [[nodiscard]] const CObject* getObject (int id) const;
 
+    /**
+     * Checks whether an object and all its parent layers are visible. In Wallpaper Engine
+     * a hidden layer also hides all of its children.
+     */
+    [[nodiscard]] bool isObjectVisible (const Object& object) const;
+
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
     void updateMouse (const glm::ivec4& viewport);
