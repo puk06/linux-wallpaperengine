@@ -42,7 +42,7 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
 	    m_ropeUVSmoothing = renderer.uvSmoothing;
 
 	    if (renderer.name == "ropetrail") {
-		m_useTrailRenderer = true;
+		m_useRopeTrailRenderer = true;
 		m_trailLength = renderer.length;
 		m_ropeSegments = std::max (2, static_cast<int> (renderer.segments));
 	    }
@@ -65,7 +65,14 @@ CParticle::CParticle (Wallpapers::CScene& scene, const Particle& particle) :
     m_particles.resize (m_maxParticles);
 
     // Calculate buffer sizes based on renderer type
-    if (m_useRopeRenderer) {
+    if (m_useRopeTrailRenderer) {
+	// Rope trail: every particle keeps its own recorded history (segments points)
+	const size_t gaps = static_cast<size_t> (std::max (1, m_ropeSegments - 1));
+	const size_t piecesPerGap = static_cast<size_t> (std::max (1, m_ropeSubdivision + 1));
+	const size_t maxQuads = static_cast<size_t> (m_maxParticles) * gaps * piecesPerGap;
+	m_vertices.resize (maxQuads * 4 * ROPE_FLOATS_PER_VERTEX);
+	m_indices.resize (maxQuads * 6);
+    } else if (m_useRopeRenderer) {
 	// Rope: connects N particles with (N-1) segments, each subdivided into sub-segments
 	const int subdivision = std::max (1, m_ropeSubdivision);
 	const int maxSubSegments = std::max (1, static_cast<int> (m_maxParticles - 1)) * subdivision;
@@ -200,7 +207,9 @@ void CParticle::render () {
 
     // Render particles
     if (m_particleCount > 0 && m_particle.material) {
-	if (m_useRopeRenderer) {
+	if (m_useRopeTrailRenderer) {
+	    renderRopeTrail ();
+	} else if (m_useRopeRenderer) {
 	    renderRope ();
 	} else {
 	    renderSprites ();
@@ -270,6 +279,14 @@ void CParticle::update (float dt) {
 	op (m_particles, m_particleCount, m_controlPoints, static_cast<float> (m_time), dt);
     }
 
+    if (m_useRopeTrailRenderer) {
+	for (uint32_t i = 0; i < m_particleCount; i++) {
+	    if (m_particles[i].isAlive ()) {
+		this->updateRopeTrail (m_particles[i], dt);
+	    }
+	}
+    }
+
     // Update animation frames
     for (uint32_t i = 0; i < m_particleCount; i++) {
 	auto& p = m_particles[i];
@@ -315,6 +332,11 @@ void CParticle::update (float dt) {
 		m_particles[writeIdx] = m_particles[readIdx];
 	    }
 	    writeIdx++;
+	} else {
+	    // Reused slots must not keep trail history from a previous particle.
+	    m_particles[readIdx].trail.clear ();
+	    m_particles[readIdx].trailHasPreviousPosition = false;
+	    m_particles[readIdx].trailAccumulator = 0.0f;
 	}
     }
     m_particleCount = writeIdx;
@@ -2088,6 +2110,247 @@ void CParticle::renderSprites () {
     // CPass::render() handles: FBO binding, texture setup, uniforms, blending, draw call, cleanup
     m_pass->render ();
 
+    glDisable (GL_DEPTH_CLAMP);
+
+#if !NDEBUG
+    glPopDebugGroup ();
+#endif
+}
+
+void CParticle::updateRopeTrail (ParticleInstance& particle, float dt) {
+    auto pushPoint = [this] (ParticleInstance& p, const glm::vec3& position) {
+	ParticleTrailPoint point;
+	point.position = position;
+	point.size = p.size;
+	point.color = p.color;
+	point.alpha = p.alpha;
+	p.trail.push_back (point);
+
+	while (p.trail.size () > static_cast<size_t> (m_ropeSegments)) {
+	    p.trail.erase (p.trail.begin ());
+	}
+    };
+
+    if (!particle.trailHasPreviousPosition) {
+	particle.trail.clear ();
+	pushPoint (particle, particle.position);
+	particle.trailPreviousPosition = particle.position;
+	particle.trailHasPreviousPosition = true;
+	particle.trailAccumulator = 0.0f;
+	return;
+    }
+
+    const float interval = static_cast<float> (m_ropeSegments) > 0.0f
+	? m_trailLength / static_cast<float> (m_ropeSegments)
+	: 0.0f;
+
+    if (interval <= 0.0f) {
+	return;
+    }
+
+    particle.trailAccumulator += dt;
+    const uint32_t steps = static_cast<uint32_t> (std::floor (particle.trailAccumulator / interval));
+    if (steps == 0) {
+	particle.trailPreviousPosition = particle.position;
+	return;
+    }
+
+    const float remainder = particle.trailAccumulator - static_cast<float> (steps) * interval;
+    const uint32_t cappedSteps = std::min (steps, static_cast<uint32_t> (m_ropeSegments));
+
+    for (uint32_t sample = 0; sample < cappedSteps; ++sample) {
+	// Age of this sample relative to the end of the frame; interpolate along the
+	// previous -> current movement so fast particles do not collapse their trail.
+	const float age = remainder + static_cast<float> (cappedSteps - sample - 1) * interval;
+	const float amount = dt > 0.0f ? std::clamp ((dt - age) / dt, 0.0f, 1.0f) : 1.0f;
+	const glm::vec3 samplePosition
+	    = particle.trailPreviousPosition + (particle.position - particle.trailPreviousPosition) * amount;
+	pushPoint (particle, samplePosition);
+    }
+
+    particle.trailAccumulator = remainder;
+    particle.trailPreviousPosition = particle.position;
+}
+
+void CParticle::renderRopeTrail () {
+    if (m_particleCount == 0 || m_pass == nullptr) {
+	return;
+    }
+
+    auto catmullRom = [] (const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2, const glm::vec3& p3,
+			  float t) -> glm::vec3 {
+	const float t2 = t * t;
+	const float t3 = t2 * t;
+	return 0.5f
+	    * ((2.0f * p1) + (-p0 + p2) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2
+	       + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+    };
+
+    uint32_t vertexIndex = 0;
+    uint32_t indexOffset = 0;
+    const int piecesPerGap = std::max (1, m_ropeSubdivision + 1);
+    const float uvScale = (m_ropeUVScale > 0.0f) ? m_ropeUVScale : 1.0f;
+
+    auto addRopeVertex = [&] (const glm::vec3& posStart, const glm::vec3& posEnd, const glm::vec3& posPrev,
+			      const glm::vec3& posAfter, const ParticleTrailPoint& start,
+			      const ParticleTrailPoint& end, float trailLength, float trailPosition, float uvX,
+			      float uvY) {
+	const uint32_t base = vertexIndex * ROPE_FLOATS_PER_VERTEX;
+
+	m_vertices[base + 0] = posStart.x;
+	m_vertices[base + 1] = posStart.y;
+	m_vertices[base + 2] = posStart.z;
+	m_vertices[base + 3] = start.size;
+
+	m_vertices[base + 4] = posEnd.x;
+	m_vertices[base + 5] = posEnd.y;
+	m_vertices[base + 6] = posEnd.z;
+	m_vertices[base + 7] = trailLength;
+
+	m_vertices[base + 8] = posPrev.x;
+	m_vertices[base + 9] = posPrev.y;
+	m_vertices[base + 10] = posPrev.z;
+	m_vertices[base + 11] = trailPosition;
+
+	m_vertices[base + 12] = posAfter.x;
+	m_vertices[base + 13] = posAfter.y;
+	m_vertices[base + 14] = posAfter.z;
+	m_vertices[base + 15] = end.size;
+
+	m_vertices[base + 16] = end.color.r;
+	m_vertices[base + 17] = end.color.g;
+	m_vertices[base + 18] = end.color.b;
+	m_vertices[base + 19] = end.alpha;
+
+	m_vertices[base + 20] = uvX;
+	m_vertices[base + 21] = uvY;
+
+	m_vertices[base + 22] = start.color.r;
+	m_vertices[base + 23] = start.color.g;
+	m_vertices[base + 24] = start.color.b;
+	m_vertices[base + 25] = start.alpha;
+
+	vertexIndex++;
+    };
+
+    for (uint32_t particleIndex = 0; particleIndex < m_particleCount; ++particleIndex) {
+	const auto& particle = m_particles[particleIndex];
+	const auto& points = particle.trail;
+
+	if (points.size () < 2) {
+	    continue;
+	}
+
+	const uint32_t gaps = static_cast<uint32_t> (points.size () - 1);
+	const uint32_t totalPoints = gaps * static_cast<uint32_t> (piecesPerGap) + 1;
+	const uint32_t totalSubSegments = totalPoints - 1;
+
+	std::vector<glm::vec3> positions (totalPoints);
+	std::vector<float> sizes (totalPoints);
+	std::vector<glm::vec4> colors (totalPoints);
+
+	for (uint32_t gap = 0; gap < gaps; ++gap) {
+	    const ParticleTrailPoint& p1 = points[gap];
+	    const ParticleTrailPoint& p2 = points[gap + 1];
+	    const ParticleTrailPoint& p0 = gap > 0 ? points[gap - 1] : p1;
+	    const ParticleTrailPoint& p3 = gap + 2 < points.size () ? points[gap + 2] : p2;
+
+	    for (int k = 0; k < piecesPerGap; ++k) {
+		const float t = static_cast<float> (k) / static_cast<float> (piecesPerGap);
+		const uint32_t index = gap * static_cast<uint32_t> (piecesPerGap) + static_cast<uint32_t> (k);
+
+		positions[index] = catmullRom (p0.position, p1.position, p2.position, p3.position, t);
+		sizes[index] = glm::mix (p1.size, p2.size, t);
+		colors[index] = glm::mix (
+		    glm::vec4 (p1.color, p1.alpha), glm::vec4 (p2.color, p2.alpha), t
+		);
+	    }
+	}
+
+	positions[totalPoints - 1] = points.back ().position;
+	sizes[totalPoints - 1] = points.back ().size;
+	colors[totalPoints - 1] = glm::vec4 (points.back ().color, points.back ().alpha);
+
+	const float trailLength = static_cast<float> (totalSubSegments) / uvScale + 1.0f;
+
+	for (uint32_t s = 0; s < totalSubSegments; ++s) {
+	    const glm::vec3& posStart = positions[s];
+	    const glm::vec3& posEnd = positions[s + 1];
+	    const glm::vec3& posPrev = s > 0 ? positions[s - 1] : posStart;
+	    const glm::vec3& posAfter = s + 2 < totalPoints ? positions[s + 2] : posEnd;
+
+	    ParticleTrailPoint start;
+	    start.size = sizes[s];
+	    start.color = glm::vec3 (colors[s]);
+	    start.alpha = colors[s].a;
+
+	    ParticleTrailPoint end;
+	    end.size = sizes[s + 1];
+	    end.color = glm::vec3 (colors[s + 1]);
+	    end.alpha = colors[s + 1].a;
+
+	    const uint32_t baseVertex = vertexIndex;
+	    const float trailPosition = static_cast<float> (s);
+
+	    addRopeVertex (
+		posStart, posEnd, posPrev, posAfter, start, end, trailLength, trailPosition, 0.0f, 0.0f
+	    );
+	    addRopeVertex (
+		posStart, posEnd, posPrev, posAfter, start, end, trailLength, trailPosition, 1.0f, 0.0f
+	    );
+	    addRopeVertex (
+		posStart, posEnd, posPrev, posAfter, start, end, trailLength, trailPosition, 1.0f, 1.0f
+	    );
+	    addRopeVertex (
+		posStart, posEnd, posPrev, posAfter, start, end, trailLength, trailPosition, 0.0f, 1.0f
+	    );
+
+	    m_indices[indexOffset++] = baseVertex + 0;
+	    m_indices[indexOffset++] = baseVertex + 1;
+	    m_indices[indexOffset++] = baseVertex + 2;
+	    m_indices[indexOffset++] = baseVertex + 2;
+	    m_indices[indexOffset++] = baseVertex + 3;
+	    m_indices[indexOffset++] = baseVertex + 0;
+	}
+    }
+
+    m_activeIndexCount = static_cast<GLsizei> (indexOffset);
+    if (m_activeIndexCount == 0) {
+	return;
+    }
+
+#if !NDEBUG
+    std::string str = "Rope trail particles ";
+    str += this->getParticle ().name + " (" + std::to_string (this->getId ()) + ", "
+	+ this->getParticle ().particleFile + ")";
+    glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
+#endif
+
+    glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
+    glBufferData (
+	GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (vertexIndex * ROPE_FLOATS_PER_VERTEX * sizeof (float)),
+	m_vertices.data (), GL_DYNAMIC_DRAW
+    );
+
+    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, m_ebo);
+    glBufferData (
+	GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr> (indexOffset * sizeof (uint32_t)), m_indices.data (),
+	GL_DYNAMIC_DRAW
+    );
+
+    updateMatrices ();
+
+    if (m_hasRefract && m_refractFBO) {
+	auto sceneFBO = getScene ().getFBO ();
+	GLint w = static_cast<GLint> (sceneFBO->getRealWidth ());
+	GLint h = static_cast<GLint> (sceneFBO->getRealHeight ());
+	glBindFramebuffer (GL_READ_FRAMEBUFFER, sceneFBO->getFramebuffer ());
+	glBindFramebuffer (GL_DRAW_FRAMEBUFFER, m_refractFBO->getFramebuffer ());
+	glBlitFramebuffer (0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    glEnable (GL_DEPTH_CLAMP);
+    m_pass->render ();
     glDisable (GL_DEPTH_CLAMP);
 
 #if !NDEBUG

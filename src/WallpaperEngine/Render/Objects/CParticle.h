@@ -23,6 +23,16 @@ namespace WallpaperEngine::Render::Objects {
 constexpr uint32_t DEFAULT_MAX_PARTICLES = 1000;
 
 /**
+ * One recorded point of a rope trail. Oldest point first.
+ */
+struct ParticleTrailPoint {
+    glm::vec3 position { 0.0f };
+    float size { 0.0f };
+    glm::vec3 color { 1.0f };
+    float alpha { 1.0f };
+};
+
+/**
  * Runtime particle instance state
  */
 struct ParticleInstance {
@@ -72,6 +82,12 @@ struct ParticleInstance {
     } initial;
 
     bool alive { false };
+
+    // Rope trail history (oldest point first, capped to the renderer's segment count)
+    std::vector<ParticleTrailPoint> trail;
+    glm::vec3 trailPreviousPosition { 0.0f };
+    float trailAccumulator { 0.0f };
+    bool trailHasPreviousPosition { false };
 
     // Get normalized lifetime position (0.0 to 1.0)
     float getLifetimePos () const { return lifetime > 0.0f ? (age / lifetime) : 1.0f; }
@@ -163,6 +179,8 @@ protected:
     // Rendering
     void renderSprites ();
     void renderRope ();
+    void renderRopeTrail ();
+    void updateRopeTrail (ParticleInstance& particle, float dt);
     void setupPass ();
     void setupGeometryCallbacks ();
     void setupParticleUniforms ();
@@ -238,6 +256,7 @@ private:
     float m_trailMinLength { 0.0f };
     // Rope renderer (rope + ropetrail both use genericropeparticle shader)
     bool m_useRopeRenderer { false };
+    bool m_useRopeTrailRenderer { false }; // ropetrail: per-particle recorded path
     int m_ropeSubdivision { 4 }; // Catmull-Rom subdivisions between points (smoothing)
     int m_ropeSegments { 4 }; // ropetrail: historical position snapshots per particle
     float m_ropeUVScale { 1.0f };
