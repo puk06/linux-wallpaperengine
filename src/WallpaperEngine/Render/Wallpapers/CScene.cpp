@@ -429,3 +429,43 @@ const CObject* CScene::getObject (int id) const {
     const auto object = this->m_objects.find (id);
     return object == this->m_objects.end () ? nullptr : object->second;
 }
+
+namespace {
+bool isObjectSelfVisible (const Object& object) {
+    if (object.is<Image> ()) {
+	return object.as<Image> ()->visible->value->getBool ();
+    }
+    if (object.is<Text> ()) {
+	return object.as<Text> ()->visible->value->getBool ();
+    }
+    if (object.is<Particle> ()) {
+	return object.as<Particle> ()->visible->value->getBool ();
+    }
+    return object.groupVisible == nullptr || object.groupVisible->value->getBool ();
+}
+} // namespace
+
+bool CScene::isObjectVisible (const Object& object) const {
+    constexpr int kMaxParentDepth = 32;
+    const Object* current = &object;
+
+    for (int depth = 0; depth <= kMaxParentDepth; ++depth) {
+	if (!isObjectSelfVisible (*current)) {
+	    return false;
+	}
+
+	if (!current->parent.has_value ()) {
+	    break;
+	}
+
+	const CObject* parent = this->getObject (current->parent.value ());
+
+	if (parent == nullptr) {
+	    break;
+	}
+
+	current = &parent->getObject ();
+    }
+
+    return true;
+}

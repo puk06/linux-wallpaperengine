@@ -133,10 +133,6 @@ private:
      */
     std::string m_content;
     /**
-     * Includes content to be added on compilation
-     */
-    std::string m_includes;
-    /**
      * Shader's content after the preprocessing step
      */
     std::string m_preprocessed;

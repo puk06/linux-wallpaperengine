@@ -76,7 +76,6 @@ ShaderUnit::ShaderUnit (
 
 void ShaderUnit::preprocess () {
     this->m_preprocessed = this->m_content;
-    this->m_includes = "";
 
     this->preprocessIncludes ();
     this->preprocessRequires ();
@@ -133,181 +132,79 @@ void ShaderUnit::preprocessVariables () {
     }
 }
 
-void ShaderUnit::preprocessIncludes () {
-    size_t start = 0, end = 0;
-    // prepare the include content
-    while ((start = this->m_preprocessed.find ("#include", end)) != std::string::npos) {
-	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
-	const size_t quoteStart = this->m_preprocessed.find_first_of ('"', start) + 1;
-	const size_t quoteEnd = this->m_preprocessed.find_first_of ('"', quoteStart);
-	const std::string filename = this->m_preprocessed.substr (quoteStart, quoteEnd - quoteStart);
+namespace {
+std::string expandIncludes (
+    const WallpaperEngine::Assets::AssetLocator& assetLocator, const std::string& source, int depth = 0
+) {
+    constexpr int kMaxIncludeDepth = 32;
 
-	// some includes might not be present
-	// and that should not be treated as an error mainly because these could come from
-	// commented out content
-	std::string content;
-
-	try {
-	    content += "// begin of include from file ";
-	    content += filename;
-	    content += "\n";
-	    content += this->m_assetLocator.includeShader (filename);
-	    content += "\n// end of included from file ";
-	    content += filename;
-	    content += "\n";
-	} catch (AssetLoadException&) {
-	    content += "// tried including file ";
-	    content += filename;
-	    content += " but was not found\n";
-	}
-
-	// replace the first two letters with a comment so the filelength doesn't change
-	this->m_preprocessed = this->m_preprocessed.replace (start, 2, "//");
-
-	this->m_includes += content;
-
-	// go to the end of the line
-	end = start;
+    if (depth > kMaxIncludeDepth) {
+	sLog.error ("Include depth limit reached while preprocessing shader");
+	return source;
     }
 
-    // ensure the included files do not include other files
-    end = 0;
+    std::string result;
+    result.reserve (source.size ());
 
-    // then apply includes in-place
-    while ((start = this->m_includes.find ("#include", end)) != std::string::npos) {
-	const size_t lineEnd = this->m_includes.find_first_of ('\n', start);
-	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
-	const size_t quoteStart = this->m_includes.find_first_of ('"', start) + 1;
-	const size_t quoteEnd = this->m_includes.find_first_of ('"', quoteStart);
-	const std::string filename = this->m_includes.substr (quoteStart, quoteEnd - quoteStart);
+    size_t position = 0;
 
-	// some includes might not be present
-	// and that should not be treated as an error mainly because these could come from
-	// commented out content
-	std::string content;
+    while (position < source.size ()) {
+	const size_t lineEnd = source.find ('\n', position);
+	const size_t end = lineEnd == std::string::npos ? source.size () : lineEnd;
+	const std::string line = source.substr (position, end - position);
+	const size_t first = line.find_first_not_of (" \t\r");
 
-	try {
-	    content = "// begin of include from file ";
-	    content += filename;
-	    content += "\n";
-	    content += this->m_assetLocator.includeShader (filename);
-	    content += "\n// end of included from file ";
-	    content += filename;
-	    content += "\n";
-	} catch (AssetLoadException&) {
-	    content = "// tried including file ";
-	    content += filename;
-	    content += " but was not found\n";
-	}
+	if (first != std::string::npos && line.compare (first, 8, "#include") == 0) {
+	    const size_t quoteStart = line.find ('"', first + 8);
+	    const size_t quoteEnd
+		= quoteStart == std::string::npos ? std::string::npos : line.find ('"', quoteStart + 1);
 
-	// file contents ready, replace things
-	this->m_includes = this->m_includes.replace (start, lineEnd - start, content);
+	    if (quoteStart != std::string::npos && quoteEnd != std::string::npos) {
+		const std::string filename = line.substr (quoteStart + 1, quoteEnd - quoteStart - 1);
 
-	// go back to the beginning of the line to properly continue detecting things
-	end = start;
-    }
+		std::string content;
 
-    // search for the main function and add the includes before that for now
-    end = 0;
-    bool includesAdded = false;
+		// some includes might not be present and that should not be treated as an error
+		// mainly because these could come from commented out content
+		try {
+		    content += "// begin of include from file ";
+		    content += filename;
+		    content += "\n";
+		    content += assetLocator.includeShader (filename);
+		    content += "\n// end of included from file ";
+		    content += filename;
+		    content += "\n";
+		} catch (WallpaperEngine::Assets::AssetLoadException&) {
+		    content += "// tried including file ";
+		    content += filename;
+		    content += " but was not found\n";
+		}
 
-    // finally, try to place the include contents before the main function
-    while ((start = this->m_preprocessed.find (" main", end)) != std::string::npos) {
-	char value = this->m_preprocessed.at (start + 5);
-
-	end = start + 5;
-
-	if (value != ' ' && value != '(') {
-	    continue;
-	}
-
-	// main located, search for uniforms and find the latest one available
-	size_t lastAttribute = this->m_preprocessed.rfind ("attribute", start);
-	size_t lastVarying = this->m_preprocessed.rfind ("varying", start);
-	size_t lastUniform = this->m_preprocessed.rfind ("uniform", start);
-	size_t latest = lastAttribute;
-
-	if (latest == std::string::npos) {
-	    latest = lastVarying;
-	} else if (latest < lastVarying && lastVarying != std::string::npos) {
-	    latest = lastVarying;
-	}
-
-	if (latest == std::string::npos) {
-	    latest = lastUniform;
-	} else if (latest < lastUniform && lastUniform != std::string::npos) {
-	    latest = lastUniform;
-	}
-
-	if (latest < start) {
-	    // find the end of the current line
-	    latest = this->m_preprocessed.find ('\n', latest);
+		result += expandIncludes (assetLocator, content, depth + 1);
+	    } else {
+		result += line;
+	    }
 	} else {
-	    // find the end of the previous line
-	    latest = this->m_preprocessed.rfind ('\n', start);
+	    result += line;
 	}
 
-	// update the function start to point to the end of the previous line
-	// as this will be used to determine the position of the includes
-	start = this->m_preprocessed.rfind ('\n', start);
-
-	// keeps track of the start and end of ifdefs to look for the right
-	// place to put the includes in
-	std::stack<size_t> ifdefStack;
-
-	// start looking for #if and #endif results and add to the stack so we find the start of the current chain of
-	// ifdefs and use that as point
-
-	// for this we'll use regex
-	const std::regex ifdef (R"((#if|#endif))");
-	std::smatch match;
-	size_t current = 0;
-
-	while (
-	    std::regex_search (this->m_preprocessed.cbegin () + current, this->m_preprocessed.cend (), match, ifdef)) {
-	    current += match.position ();
-
-	    // if it's opening an #ifdef keep track of the start of the block
-	    // and that's it
-	    if (this->m_preprocessed.substr (current, 3) == "#if") {
-		// go to the next character so the regex doesn't match with the same thing again
-		ifdefStack.push (current++);
-		continue;
-	    }
-
-	    // go to the next character so the regex doesn't match with the same thing again
-	    current++;
-
-	    // most likely a syntax error, but we'll ignore it for now...
-	    if (ifdefStack.empty ()) {
-		continue;
-	    }
-
-	    size_t stackStart = ifdefStack.top ();
-	    ifdefStack.pop ();
-
-	    if (latest > stackStart && latest <= current) {
-		// The insertion point is inside a conditional block.
-		// Move to BEFORE the #if so includes are available to all branches
-		// (e.g. genericropeparticle.vert has #if GS_ENABLED wrapping two main() functions).
-		size_t beforeIfdef = this->m_preprocessed.rfind ('\n', stackStart);
-		latest = (beforeIfdef != std::string::npos) ? beforeIfdef : 0;
-	    }
+	if (lineEnd == std::string::npos) {
+	    break;
 	}
 
-	// no more matches, get the one that happens the earliest
-	// TODO: IS THIS GOOD ENOUGH? MAYBE WE SHOULD BE GETTING THE FIRST #IF BLOCK INSTEAD?
-	latest = std::min (latest, start);
-
-	// finally insert it there
-	this->m_preprocessed.insert (latest + 1, this->m_includes + '\n');
-	includesAdded = true;
-	break;
+	result += '\n';
+	position = lineEnd + 1;
     }
 
-    if (!includesAdded) {
-	sLog.exception ("Could not find where to place includes for shader unit ", this->m_file);
-    }
+    return result;
+}
+} // namespace
+
+void ShaderUnit::preprocessIncludes () {
+    // Expand includes in-place so conditional guards and macros defined around an
+    // #include keep working (for example genericparticle.frag defines
+    // SOFTBLEND_DEPTH_SAMPLER before including common_softblending.h inside #if SOFTBLENDING).
+    this->m_preprocessed = expandIncludes (this->m_assetLocator, this->m_preprocessed);
 }
 
 void ShaderUnit::preprocessRequires () {
